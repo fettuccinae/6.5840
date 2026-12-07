@@ -30,7 +30,19 @@ func MakeClerk(clnt *tester.Clnt, server string) kvtest.IKVClerk {
 // arguments. Additionally, reply must be passed as a pointer.
 func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 	// You will have to modify this function.
-	return "", 0, rpc.ErrNoKey
+	args := rpc.GetArgs{}
+	reply := rpc.GetReply{}
+	args.Key = key
+
+	for {
+		ok := ck.clnt.Call(ck.server, "KVServer.Get", &args, &reply)
+		if ok {
+			if reply.Err == rpc.ErrNoKey || reply.Err == rpc.OK{
+				return reply.Value, reply.Version, reply.Err
+			}
+		}
+	}
+	// return "", 0, rpc.ErrNoKey
 }
 
 // Put updates key with value only if the version in the
@@ -52,5 +64,21 @@ func (ck *Clerk) Get(key string) (string, rpc.Tversion, rpc.Err) {
 // arguments. Additionally, reply must be passed as a pointer.
 func (ck *Clerk) Put(key, value string, version rpc.Tversion) rpc.Err {
 	// You will have to modify this function.
-	return rpc.ErrNoKey
+	arg := rpc.PutArgs{}
+	arg.Key = key
+	arg.Value = value
+	arg.Version = version
+	reply := rpc.PutReply{}
+	first := true
+	for {
+		ok := ck.clnt.Call(ck.server, "KVServer.Put", &arg, &reply)
+		if ok{
+			err := reply.Err
+			if err == rpc.ErrVersion && !first{
+				return rpc.ErrMaybe
+			}
+			return err
+		}
+	}
+	// return rpc.ErrNoKey
 }
