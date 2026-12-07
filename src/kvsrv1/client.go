@@ -77,7 +77,10 @@ func (ck *Clerk) Put(key, value string, version rpc.Tversion) rpc.Err {
 			if err == rpc.ErrVersion && !first{
 				return rpc.ErrMaybe
 			}
-			return err
+			if err == rpc.OK || err == rpc.ErrNoKey || (err == rpc.ErrVersion && first){
+				return err
+			}
+			first = false
 		}
 	}
 	// return rpc.ErrNoKey
