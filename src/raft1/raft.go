@@ -13,11 +13,18 @@ import (
 	"sync"
 	"time"
 
-	//	"6.5840/labgob"
+	// "6.5840/labgob"
 	"6.5840/labrpc"
 	"6.5840/raftapi"
 	tester "6.5840/tester1"
 )
+
+//Raft log item (need term with each command associated)
+type LogItem struct{
+	Term int
+	Command any
+}
+
 
 // A Go object implementing a single Raft peer.
 type Raft struct {
@@ -30,11 +37,23 @@ type Raft struct {
 	// Look at the paper's Figure 2 for a description of what
 	// state a Raft server must maintain.
 	// from fig 2 for election state
+	//election
 	currentTerm int
 	votedFor int
 	role int // 0 1 2
 	lastHeard time.Time
 	electionTimeout time.Duration
+
+	//logs
+	log []LogItem
+	commitIndex int
+	lastApplied int
+
+	//leader
+	nextIndex []int
+	matchIndex []int
+
+	applyCh chan raftapi.ApplyMsg
 
 }
 
@@ -121,6 +140,8 @@ type RequestVoteArgs struct {
 	// Your data here (3A, 3B).
 	Term int
 	CandidateID int
+	LastLogIndex int
+	LastLogTerm LogItem
 }
 
 // example RequestVote RPC reply structure.
@@ -140,6 +161,7 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 
 	argTerm := args.Term
 	if (argTerm < rf.currentTerm){
+		rf.dlog(dDrop, "RV_DENY <-S%d argTerm=%d (stale)", args.CandidateID, argTerm)
 		reply.VoteGranted = false
 		reply.Term = rf.currentTerm
 		return
@@ -148,16 +170,23 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 		rf.currentTerm = argTerm
 		rf.role = 0
 		rf.votedFor = -1
+		rf.dlog(dTerm, "STEPDOWN <-S%d newTerm=%d (via RV)", args.CandidateID, argTerm)
 	}
 	reply.Term = rf.currentTerm
 
 	// need this for the case when term is updated but vote is yet uncasted for a new election.
 	if (rf.votedFor == -1 || rf.votedFor == args.CandidateID){
-		rf.votedFor = args.CandidateID
-		reply.VoteGranted = true
-		rf.resetElectionTimer()
+		if (rf.log[len(rf.log) - 1].Term <= args.LastLogTerm.Term){
+			rf.votedFor = args.CandidateID
+			reply.VoteGranted = true
+			rf.resetElectionTimer()
+			rf.dlog(dVote, "GRANT ->S%d argLastIdx=%d argLastTerm=%d", args.CandidateID, args.LastLogIndex, args.LastLogTerm.Term)
+		} else {
+			rf.dlog(dVote, "DENY ->S%d myLastTerm=%d argLastTerm=%d (log)", args.CandidateID, rf.log[len(rf.log)-1].Term, args.LastLogTerm.Term)
+		}
 	} else{
 		reply.VoteGranted = false
+		rf.dlog(dVote, "DENY ->S%d votedFor=S%d", args.CandidateID, rf.votedFor)
 	}
 }
 
@@ -194,95 +223,6 @@ func (rf *Raft) sendRequestVote(server int, args *RequestVoteArgs, reply *Reques
 }
 
 
-// AppendEntries RPC struct
-type AppendEntriesArgs struct{
-	Term int
-	LeaderID int
-}
-
-type AppendEntriesReply struct{
-	Term int
-	Success bool
-}
-
-// AppendEntries handler
-func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
-	rf.mu.Lock()
-	defer rf.mu.Unlock()
-	if (args.Term < rf.currentTerm){
-		reply.Success = false
-		reply.Term = rf.currentTerm
-		return
-	}
-	if (args.Term > rf.currentTerm){
-		rf.votedFor = -1
-		rf.currentTerm = args.Term
-	}
-	rf.role = 0
-	rf.resetElectionTimer()
-	reply.Success = true
-	reply.Term = rf.currentTerm
-	
-}
-
-// the service using Raft (e.g. a k/v server) wants to start
-// agreement on the next command to be appended to Raft's log. if this
-// server isn't the leader, returns false. otherwise start the
-// agreement and return immediately. there is no guarantee that this
-// command will ever be committed to the Raft log, since the leader
-// may fail or lose an election.
-//
-// the first return value is the index that the command will appear at
-// if it's ever committed. the second return value is the current
-// term. the third return value is true if this server believes it is
-// the leader.
-func (rf *Raft) Start(command interface{}) (int, int, bool) {
-	index := -1
-	term := -1
-	isLeader := true
-
-	// Your code here (3B).
-
-
-	return index, term, isLeader
-}
-
-
-func (rf *Raft) sendHeartbeats(term int){
-	for true{
-		rf.mu.Lock()
-
-		if (rf.role != 2 || rf.currentTerm != term){
-			rf.mu.Unlock()
-			return
-		}
-		args := AppendEntriesArgs{rf.currentTerm, rf.me}
-		rf.mu.Unlock()
-		for idx, _ := range(rf.peers){
-			if (idx == rf.me){
-				continue
-			}
-			go func(server int, args AppendEntriesArgs){
-				reply := AppendEntriesReply{}
-				ok := rf.peers[server].Call("Raft.AppendEntries", &args, &reply)
-				if (!ok){
-					return
-				}
-				rf.mu.Lock()
-				defer rf.mu.Unlock()
-				if (reply.Term > rf.currentTerm){
-					rf.role = 0
-					rf.votedFor = -1
-					rf.currentTerm = reply.Term
-				}
-				
-			}(idx, args)
-		}
-		time.Sleep(100* time.Millisecond)
-	}
-}
-
-
 func (rf *Raft) ticker() {
 	for true {
 
@@ -306,14 +246,16 @@ func (rf *Raft) startElection(){
 	rf.currentTerm++
 	rf.votedFor = rf.me
 	rf.resetElectionTimer()
+	rf.dlog(dTerm, "ELECTION_START logLen=%d timeout=%v", len(rf.log), rf.electionTimeout)
 	term := rf.currentTerm
 	votes := 1
+	args := RequestVoteArgs{term, rf.me, len(rf.log)-1, rf.log[len(rf.log)-1]}
 	for idx := range(rf.peers){
 		if (idx == rf.me){
 			continue
 		}
-		go func(server int, term int){
-			args := RequestVoteArgs{term, rf.me}
+		go func(server int, term int, args RequestVoteArgs){
+			
 			reply := RequestVoteReply{}
 			ok := rf.sendRequestVote(server, &args, &reply)
 			if !ok {
@@ -325,6 +267,7 @@ func (rf *Raft) startElection(){
 				rf.currentTerm = reply.Term
 				rf.role = 0
 				rf.votedFor = -1
+				rf.dlog(dTerm, "STEPDOWN <-S%d replyTerm=%d (via RV reply)", server, reply.Term)
 				return
 			}
 			if rf.role != 1 || rf.currentTerm != term {
@@ -335,19 +278,243 @@ func (rf *Raft) startElection(){
 				votes++
 				if votes > len(rf.peers)/2{
 					rf.role = 2
+					rf.dlog(dLeader, "ELECTED votes=%d/%d logLen=%d", votes, len(rf.peers), len(rf.log))
+					rf.nextIndex = make([]int, len(rf.peers))
+					rf.matchIndex = make([]int, len(rf.peers))
+					for i := range rf.peers{
+						rf.nextIndex[i] = len(rf.log)
+						rf.matchIndex[i] = 0
+					}
 					go rf.sendHeartbeats(term)
 				}
 			}
 
-		}(idx, term)
+		}(idx, term, args)
 	}
 
 }
+
 
 func (rf *Raft) resetElectionTimer(){
 	rf.lastHeard = time.Now()
 	rf.electionTimeout = time.Duration(300 + (rand.Int63() % 300))* time.Millisecond
 }
+
+
+
+// AppendEntries RPC struct
+type AppendEntriesArgs struct{
+	Term int
+	LeaderID int
+	PrevLogIndex int
+	PrevLogTerm int
+	Entries []LogItem
+	LeaderCommitIndex int
+}
+
+type AppendEntriesReply struct{
+	Term int
+	Success bool
+}
+
+// AppendEntries handler
+func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply) {
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	if (args.Term < rf.currentTerm){
+		rf.dlog(dDrop, "AE_REJECT <-S%d argTerm=%d (stale)", args.LeaderID, args.Term)
+		reply.Success = false
+		reply.Term = rf.currentTerm
+		return
+	}
+	if (args.Term > rf.currentTerm){
+		rf.votedFor = -1
+		rf.currentTerm = args.Term
+		rf.dlog(dTerm, "STEPDOWN <-S%d newTerm=%d (via AE)", args.LeaderID, args.Term)
+	}
+	rf.role = 0
+	rf.resetElectionTimer()
+	//adding new entries
+	reply.Success = false
+	// make sure previous idx termss are same, raft guarntee if index and term is same, everything before is same
+	if (args.PrevLogIndex <= len(rf.log)-1 && args.PrevLogTerm == rf.log[args.PrevLogIndex].Term){
+		// leader sent some entries
+		if (len(args.Entries) != 0){
+			for i, entry := range args.Entries{
+				idx := args.PrevLogIndex + i+1
+				if (idx < len(rf.log)){
+					if (rf.log[idx].Term != entry.Term){
+						rf.log = rf.log[:idx]
+						rf.log = append(rf.log, entry)
+					}
+				} else{
+					rf.log = append(rf.log, entry)
+				}
+			}
+			rf.dlog(dAppend, "AE_RECV <-S%d OK prevIdx=%d n=%d newLogLen=%d", args.LeaderID, args.PrevLogIndex, len(args.Entries), len(rf.log))
+		}
+		if (args.LeaderCommitIndex > rf.commitIndex){
+			//unsafe
+			// rf.commitIndex = min(len(rf.log)-1, args.LeaderCommitIndex)
+			rf.commitIndex = min(args.PrevLogIndex + len(args.Entries), args.LeaderCommitIndex)
+			rf.dlog(dCommit, "New COMMIT <-S%d commitIdx=%d logLen=%d", args.LeaderID, rf.commitIndex, len(rf.log))
+		}
+		reply.Success = true
+		
+	} else{
+		rf.dlog(dAppend, "AE_RECV <-S%d REJECT prevIdx=%d prevTerm=%d myLastIdx=%d myLastTerm=%d n=%d",
+			args.LeaderID, args.PrevLogIndex, args.PrevLogTerm, len(rf.log)-1, rf.log[len(rf.log)-1].Term, len(args.Entries))
+	}
+	reply.Term = rf.currentTerm
+	
+}
+
+// the service using Raft (e.g. a k/v server) wants to start
+// agreement on the next command to be appended to Raft's log. if this
+// server isn't the leader, returns false. otherwise start the
+// agreement and return immediately. there is no guarantee that this
+// command will ever be committed to the Raft log, since the leader
+// may fail or lose an election.
+//
+// the first return value is the index that the command will appear at
+// if it's ever committed. the second return value is the current
+// term. the third return value is true if this server believes it is
+// the leader.
+func (rf *Raft) Start(command interface{}) (int, int, bool) {
+	index := -1
+	term := -1
+	isLeader := true
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	// Your code here (3B).
+	if (rf.role != 2){
+		return index, term, !isLeader 
+	}
+	logItem := LogItem{rf.currentTerm, command}
+	rf.log = append(rf.log, logItem)
+	index = len(rf.log)-1
+	term = rf.currentTerm
+	rf.dlog(dClient, "START idx=%d logLen=%d", index, len(rf.log))
+	return index, term, isLeader
+}
+
+
+func (rf *Raft) sendHeartbeats(term int){
+	for true{
+		rf.mu.Lock()
+
+		if (rf.role != 2 || rf.currentTerm != term){
+			rf.mu.Unlock()
+			return
+		}
+		// var piggyBack bool
+		// if (len(rf.log)-1 > rf.commitIndex){
+		// 	piggyBack = true
+		// }
+		peers:= rf.peers
+		me := rf.me
+		rf.mu.Unlock()
+		for idx := range(peers){
+			if (idx == me){
+				continue
+			}
+			go func(server int){
+				rf.mu.Lock()
+
+				entries := make([]LogItem, 0)
+				lastLogIndex := len(rf.log)-1
+				prevLogIndex := rf.nextIndex[server]-1
+				prevLogTerm := rf.log[prevLogIndex].Term
+				if (rf.nextIndex[server] <= lastLogIndex){
+					entries = rf.log[rf.nextIndex[server]:]
+				}
+				args := AppendEntriesArgs{rf.currentTerm, rf.me, prevLogIndex, prevLogTerm, entries, rf.commitIndex}
+				reply := AppendEntriesReply{}
+				rf.dlog(dAppend, "AE->S%d prevIdx=%d prevTerm=%d n=%d commit=%d", server, prevLogIndex, prevLogTerm, len(entries), rf.commitIndex)
+
+				rf.mu.Unlock()
+				ok := rf.peers[server].Call("Raft.AppendEntries", &args, &reply)
+				if (!ok){
+					
+					// rf.dlog(dDrop, "AE->S%d FAILED (network)", server)
+					return
+				}
+				rf.mu.Lock()
+				defer rf.mu.Unlock()
+				// stale leader
+				if (reply.Term > rf.currentTerm){
+					rf.role = 0
+					rf.votedFor = -1
+					rf.currentTerm = reply.Term
+					rf.dlog(dTerm, "STEPDOWN <-S%d replyTerm=%d (via AE reply)", server, reply.Term)
+					return
+				}
+				// appended
+				if (reply.Success == true && len(entries) != 0){
+					rf.nextIndex[server] = lastLogIndex+1
+					rf.matchIndex[server] = lastLogIndex
+					rf.dlog(dAppend, "AE<-S%d OK nextIdx=%d matchIdx=%d", server, rf.nextIndex[server], rf.matchIndex[server])
+				}
+				if (reply.Success == false){
+					rf.nextIndex[server]--
+					rf.nextIndex[server] = max(1, rf.nextIndex[server])
+					rf.dlog(dAppend, "AE<-S%d REJECT dec nextIdx=%d", server, rf.nextIndex[server])
+				}
+				
+			}(idx)
+		}
+		time.Sleep(100* time.Millisecond)
+	}
+}
+
+
+func (rf *Raft) commiter(){
+	for true {
+		rf.mu.Lock()
+		if (rf.role != 2 || rf.commitIndex == len(rf.log)){
+			rf.mu.Unlock()
+			time.Sleep(10 * time.Millisecond)
+			continue
+		}
+		count := 1
+		for idx := range(rf.peers){
+			if (idx == rf.me){
+				continue
+			}
+			if (rf.matchIndex[idx] == len(rf.log)-1){
+				count++
+			}
+		}
+		// log.Printf("count: %d total peers: %d", count, len(rf.peers))
+		if (count > len(rf.peers)/2){
+			rf.commitIndex = len(rf.log)-1
+			rf.dlog(dCommit, "COMMIT commitIdx=%d count=%d/%d logLen=%d", rf.commitIndex, count, len(rf.peers), len(rf.log))
+		}
+		rf.mu.Unlock()
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+
+func (rf *Raft) sendMsg(){
+	for true{
+		rf.mu.Lock()
+		var msgs []raftapi.ApplyMsg
+
+		for (rf.lastApplied < rf.commitIndex){
+			rf.lastApplied++
+			rf.dlog(dApply, "APPLY idx=%d commitIdx=%d", rf.lastApplied, rf.commitIndex)
+			msgs = append(msgs, raftapi.ApplyMsg{CommandValid: true, Command: rf.log[rf.lastApplied].Command, CommandIndex: rf.lastApplied}) 
+		}
+		rf.mu.Unlock()
+		for _, msg := range msgs{
+			rf.applyCh <- msg
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+
 // the service or tester wants to create a Raft server. the ports
 // of all the Raft servers (including this one) are in peers[]. this
 // server's port is peers[me]. all the servers' peers[] arrays
@@ -370,12 +537,27 @@ func Make(peers []*labrpc.ClientEnd, me int,
 	rf.votedFor = -1
 	rf.lastHeard = time.Now()
 	rf.resetElectionTimer()
+	rf.applyCh = applyCh
+	rf.log = make([]LogItem, 1)
+	rf.log[0].Command = nil
+	rf.log[0].Term = 0
+
+	for i := range rf.nextIndex{
+		rf.nextIndex[i] = 1
+	}
 
 	// initialize from state persisted before a crash
 	rf.readPersist(persister.ReadRaftState())
+	rf.dlog(dTerm, "INIT logLen=%d timeout=%v", len(rf.log), rf.electionTimeout)
 
 	// start ticker goroutine to start elections
 	go rf.ticker()
+
+	// start checking for new commits
+	go rf.commiter()
+
+	// start sending output to applyCh channel.
+	go rf.sendMsg()
 
 
 	return rf
