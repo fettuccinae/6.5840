@@ -10,14 +10,14 @@ package raft
 
 import (
 	"fmt"
-	//"log"
+	"log"
 	"math/rand"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
-	"6.5840/tester1"
+	tester "6.5840/tester1"
 )
 
 // The tester generously allows solutions to complete elections in one second
@@ -814,11 +814,11 @@ func TestPersist23C(t *testing.T) {
 	for iters := 0; iters < 5; iters++ {
 		ts.one(10+index, servers, true)
 		index++
-
+		log.Printf("Loop index: %d, iter %d", index, iters)
 		leader1 := ts.checkOneLeader()
 
 		ts.kill([]int{(leader1 + 1) % servers, (leader1 + 2) % servers})
-
+		log.Printf("First")
 		ts.one(10+index, servers-2, true)
 		index++
 
@@ -831,7 +831,7 @@ func TestPersist23C(t *testing.T) {
 		time.Sleep(RaftElectionTimeout)
 
 		ts.restart([]int{(leader1 + 3) % servers})
-
+		log.Printf("Second")
 		ts.one(10+index, servers-2, true)
 		index++
 
