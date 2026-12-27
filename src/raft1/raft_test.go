@@ -814,7 +814,6 @@ func TestPersist23C(t *testing.T) {
 	for iters := 0; iters < 5; iters++ {
 		ts.one(10+index, servers, true)
 		index++
-		log.Printf("Loop index: %d, iter %d", index, iters)
 		leader1 := ts.checkOneLeader()
 
 		ts.kill([]int{(leader1 + 1) % servers, (leader1 + 2) % servers})
@@ -831,7 +830,6 @@ func TestPersist23C(t *testing.T) {
 		time.Sleep(RaftElectionTimeout)
 
 		ts.restart([]int{(leader1 + 3) % servers})
-		log.Printf("Second")
 		ts.one(10+index, servers-2, true)
 		index++
 
