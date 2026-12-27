@@ -66,7 +66,7 @@ func (rf *Raft) logTerm(logicalIndex int) int{
 	return (rf.log[logicalIndex - rf.lastSnapIndex].Term)
 }
 func (rf *Raft) logIndex(logicalIndex int) int{
-	return logicalIndex-rf.lastSnapIndex
+	return logicalIndex - rf.lastSnapIndex
 }
 
 
@@ -99,7 +99,7 @@ func (rf *Raft) GetState() (int, bool) {
 // after you've implemented snapshots, pass the current snapshot
 // (or nil if there's not yet a snapshot).
 //called while holding the rf lock
-func (rf *Raft) persist() {
+func (rf *Raft) persist(snapshot []byte) {
 	// Your code here (3C).
 	// Example:
 	w := new(bytes.Buffer)
@@ -107,8 +107,14 @@ func (rf *Raft) persist() {
 	e.Encode(rf.currentTerm)
 	e.Encode(rf.votedFor)
 	e.Encode(rf.log)
+	e.Encode(rf.lastSnapIndex)
+	e.Encode(rf.lastSnapTerm)
 	raftstate := w.Bytes()
-	rf.persister.Save(raftstate, nil)
+	if (snapshot == nil){
+		rf.persister.Save(raftstate, rf.persister.ReadSnapshot())
+	} else{
+		rf.persister.Save(raftstate, snapshot)
+	}
 }
 
 
@@ -127,13 +133,19 @@ func (rf *Raft) readPersist(data []byte) {
 	var currentTerm int
 	var votedFor int
 	var log []LogItem
+	var lastSnapIndex int
+	var lastSnapTerm int
 	if d.Decode(&currentTerm) != nil ||
-	   d.Decode(&votedFor) != nil || d.Decode(&log) != nil{
+	   d.Decode(&votedFor) != nil || d.Decode(&log) != nil || d.Decode(&lastSnapIndex) != nil|| d.Decode(&lastSnapTerm)!= nil{
 	  rf.dlog(dDrop, "Error decoding")
 	} else {
 	  rf.currentTerm = currentTerm
 	  rf.votedFor = votedFor
 	  rf.log = log
+	  rf.lastSnapIndex = lastSnapIndex
+	  rf.lastSnapTerm = lastSnapTerm
+	  rf.commitIndex = rf.lastSnapIndex
+	  rf.lastApplied = rf.lastSnapIndex
 	}
 }
 
@@ -151,6 +163,17 @@ func (rf *Raft) PersistBytes() int {
 // that index. Raft should now trim its log as much as possible.
 func (rf *Raft) Snapshot(index int, snapshot []byte) {
 	// Your code here (3D).
+	
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	rf.dlog(dClient, "Snapshot stargts here with index: %d, lenght of log: %d", index, rf.lastSnapIndex+ len(rf.log))
+	physical_idx := rf.logIndex(index)
+	rf.lastSnapIndex = index
+	rf.lastSnapTerm = rf.log[physical_idx].Term
+	rf.log = rf.log[(physical_idx):]
+	rf.dlog(dElse, " lenght of log: %d",  len(rf.log))
+
+	rf.persist(snapshot)
 
 }
 
@@ -191,7 +214,7 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 		rf.currentTerm = argTerm
 		rf.role = 0
 		rf.votedFor = -1
-		rf.persist()
+		rf.persist(nil)
 		rf.dlog(dTerm, "STEPDOWN <-S%d newTerm=%d (via RV)", args.CandidateID, argTerm)
 	}
 	reply.Term = rf.currentTerm
@@ -203,7 +226,7 @@ func (rf *Raft) RequestVote(args *RequestVoteArgs, reply *RequestVoteReply) {
 			rf.votedFor = args.CandidateID
 			reply.VoteGranted = true
 			rf.resetElectionTimer()
-			rf.persist()
+			rf.persist(nil)
 			rf.dlog(dVote, "GRANT ->S%d argLastIdx=%d argLastTerm=%d", args.CandidateID, args.LastLogIndex, args.LastLogTerm)
 		} else {
 			rf.dlog(dVote, "DENY ->S%d myLastTerm=%d argLastTerm=%d (log)", args.CandidateID, rf.logTerm(n), args.LastLogTerm)
@@ -269,7 +292,7 @@ func (rf *Raft) startElection(){
 	rf.role = 1
 	rf.currentTerm++
 	rf.votedFor = rf.me
-	rf.persist()
+	rf.persist(nil)
 	rf.resetElectionTimer()
 	rf.dlog(dTerm, "ELECTION_START logLen=%d timeout=%v", rf.lastLogIndex()+1, rf.electionTimeout)
 	term := rf.currentTerm
@@ -292,7 +315,7 @@ func (rf *Raft) startElection(){
 				rf.currentTerm = reply.Term
 				rf.role = 0
 				rf.votedFor = -1
-				rf.persist()
+				rf.persist(nil)
 				rf.dlog(dTerm, "STEPDOWN <-S%d replyTerm=%d (via RV reply)", server, reply.Term)
 				return
 			}
@@ -359,7 +382,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	if (args.Term > rf.currentTerm){
 		rf.votedFor = -1
 		rf.currentTerm = args.Term
-		rf.persist()
+		rf.persist(nil)
 		rf.dlog(dTerm, "STEPDOWN <-S%d newTerm=%d (via AE)", args.LeaderID, args.Term)
 	}
 	rf.role = 0
@@ -367,6 +390,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	//adding new entries
 	reply.Success = false
 	// make sure previous idx termss are same, raft guarntee if index and term is same, everything before is same
+	rf.dlog(dElse, "Sometimes negative number here. Prev Log term: %d")
 	if (args.PrevLogIndex <= rf.lastLogIndex() && args.PrevLogTerm == rf.logTerm(args.PrevLogIndex)){
 		// leader sent some entries
 		if (len(args.Entries) != 0){
@@ -382,7 +406,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 					rf.log = append(rf.log, entry)
 				}
 			}
-			rf.persist()
+			rf.persist(nil)
 			rf.dlog(dAppend, "AE_RECV <-S%d OK prevIdx=%d n=%d newLogLen=%d", args.LeaderID, args.PrevLogIndex, len(args.Entries), rf.lastLogIndex()+1)
 		}
 		if (args.LeaderCommitIndex > rf.commitIndex){
@@ -396,16 +420,16 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 		
 	} else{
 		rf.dlog(dAppend, "AE_RECV <-S%d REJECT prevIdx=%d prevTerm=%d myLastIdx=%d myLastTerm=%d n=%d",
-			args.LeaderID, args.PrevLogIndex, args.PrevLogTerm, rf.lastLogIndex(), rf.log[rf.lastLogIndex()].Term, len(args.Entries))
+			args.LeaderID, args.PrevLogIndex, args.PrevLogTerm, rf.lastLogIndex(), rf.logTerm(rf.lastLogIndex()), len(args.Entries))
 	}
 	//optimization reply
 	if (reply.Success == false && args.PrevLogIndex <= rf.lastLogIndex()){
-		reply.XTerm = rf.log[args.PrevLogIndex].Term
-		for r_idx := rf.lastLogIndex(); r_idx >= 0; r_idx-- {
-			if (rf.log[r_idx].Term == reply.XTerm){
+		reply.XTerm = rf.logTerm(args.PrevLogIndex)
+		for r_idx := rf.lastLogIndex(); r_idx > rf.lastSnapIndex; r_idx-- {
+			if (rf.logTerm(r_idx) == reply.XTerm){
 				reply.XIndex = r_idx
 			}
-			if (rf.log[r_idx].Term < reply.XTerm){
+			if (rf.logTerm(r_idx) < reply.XTerm){
 				break
 			}
 		}
@@ -440,7 +464,7 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	rf.log = append(rf.log, logItem)
 	index = rf.lastLogIndex()
 	term = rf.currentTerm
-	rf.persist()
+	rf.persist(nil)
 	rf.dlog(dClient, "START idx=%d logLen=%d", index, rf.lastLogIndex()+1)
 	return index, term, isLeader
 }
@@ -470,10 +494,18 @@ func (rf *Raft) sendHeartbeats(term int){
 
 				entries := make([]LogItem, 0)
 				lastLogIndex := rf.lastLogIndex()
-				prevLogIndex := rf.nextIndex[server]-1
-				prevLogTerm := rf.log[prevLogIndex].Term
+				prevLogIndex := max(0, rf.nextIndex[server]-1)
+				if (rf.logIndex(prevLogIndex) < 0){
+						rf.dlog(dElse, "Too old client %d", server)
+						rf.mu.Unlock()
+						go rf.sendSnapshot(server)
+						return
+
+				}
+				rf.dlog(dElse, "For server S%d Previous log index: %d, haram: %d, someother: %d",server, prevLogIndex, rf.logIndex(prevLogIndex), rf.lastSnapIndex)
+				prevLogTerm := rf.logTerm(prevLogIndex)
 				if (rf.nextIndex[server] <= lastLogIndex){
-					entries = append([]LogItem(nil), rf.log[rf.nextIndex[server]:]...)
+					entries = append([]LogItem(nil), rf.log[rf.logIndex(rf.nextIndex[server]):]...)
 				}
 				args := AppendEntriesArgs{rf.currentTerm, rf.me, prevLogIndex, prevLogTerm, entries, rf.commitIndex}
 				reply := AppendEntriesReply{}
@@ -482,8 +514,9 @@ func (rf *Raft) sendHeartbeats(term int){
 				rf.mu.Unlock()
 				ok := rf.peers[server].Call("Raft.AppendEntries", &args, &reply)
 				if (!ok){
-					
-					// rf.dlog(dDrop, "AE->S%d FAILED (network)", server)
+					rf.mu.Lock()
+					rf.dlog(dDrop, "AE->S%d FAILED (network)", server)
+					rf.mu.Unlock()
 					return
 				}
 				rf.mu.Lock()
@@ -493,7 +526,7 @@ func (rf *Raft) sendHeartbeats(term int){
 					rf.role = 0
 					rf.votedFor = -1
 					rf.currentTerm = reply.Term
-					rf.persist()
+					rf.persist(nil)
 					rf.dlog(dTerm, "STEPDOWN <-S%d replyTerm=%d (via AE reply)", server, reply.Term)
 					return
 				}
@@ -522,12 +555,20 @@ func (rf *Raft) sendHeartbeats(term int){
 						rf.dlog(dAppend, "AE<-S%d REJECT dec nextIdx=%d", server, rf.nextIndex[server])
 						return
 					}
+					if (reply.XIndex <= rf.lastSnapIndex){
+						rf.nextIndex[server] = rf.lastLogIndex()+1
+						rf.matchIndex[server] = rf.lastLogIndex()
+						rf.dlog(dElse, "Too old client")
+						go rf.sendSnapshot(server)
+						return
+					}
+
 					lastEntryForXTerm := 0
 					for idx := range(rf.lastLogIndex()+1){
-						if (rf.log[idx].Term == reply.XTerm){
+						if (rf.logTerm(idx) == reply.XTerm){
 							lastEntryForXTerm = idx
 						}
-						if (rf.log[idx].Term > reply.XTerm){
+						if (rf.logTerm(idx) > reply.XTerm){
 							break
 						}
 					}
@@ -560,7 +601,7 @@ func (rf *Raft) commiter(){
 			continue
 		}
 		for n := rf.lastLogIndex(); n > rf.commitIndex; n--{
-			if (rf.log[n].Term != rf.currentTerm){
+			if (rf.logTerm(n) != rf.currentTerm){
 				continue
 			}
 			count := 1
@@ -592,7 +633,7 @@ func (rf *Raft) sendMsg(){
 		for (rf.lastApplied < rf.commitIndex){
 			rf.lastApplied++
 			rf.dlog(dApply, "APPLY idx=%d commitIdx=%d", rf.lastApplied, rf.commitIndex)
-			msgs = append(msgs, raftapi.ApplyMsg{CommandValid: true, Command: rf.log[rf.lastApplied].Command, CommandIndex: rf.lastApplied}) 
+			msgs = append(msgs, raftapi.ApplyMsg{CommandValid: true, Command: rf.log[rf.logIndex(rf.lastApplied)].Command, CommandIndex: rf.lastApplied}) 
 		}
 		rf.mu.Unlock()
 		for _, msg := range msgs{
@@ -601,6 +642,82 @@ func (rf *Raft) sendMsg(){
 		time.Sleep(10 * time.Millisecond)
 	}
 }
+
+
+// SnapshotRPC struct
+type SnapshotRPCArgs struct{
+	Term int
+	LeaderID int
+	LastSnapIndex int
+	LastSnapTerm int
+	Offset int
+	Data []byte
+	Log []LogItem
+	Done bool
+}
+
+type SnapshotRPCReply struct{
+	Term int
+}
+
+func (rf *Raft) sendSnapshot(server int){
+	rf.mu.Lock()
+	rf.dlog(dElse, "Snapshot sending %d", server)
+	args := SnapshotRPCArgs{rf.currentTerm, rf.me, rf.lastSnapIndex, rf.lastSnapTerm, 0, rf.persister.ReadSnapshot(), rf.log, true}
+	rf.dlog(dElse, "Size of snapshot%d", rf.persister.SnapshotSize())
+	reply := SnapshotRPCReply{}
+	rf.mu.Unlock()
+	ok := rf.peers[server].Call("Raft.InstallSnapshot", &args, &reply)
+	if (!ok){
+		rf.mu.Lock()
+		rf.dlog(dElse, "Snapshot succesffulyy installed by %d", server)
+		rf.mu.Unlock()
+		return
+	}
+	rf.mu.Lock()
+	defer rf.mu.Unlock()
+	if (reply.Term > rf.currentTerm){
+		rf.role = 0
+		rf.votedFor = -1
+		rf.currentTerm = reply.Term
+		rf.persist(nil)
+		rf.dlog(dTerm, "STEPDOWN <-S%d replyTerm=%d (via AE reply)", server, reply.Term)
+		return
+	}
+	rf.nextIndex[server] = rf.lastLogIndex()+1
+	rf.matchIndex[server] = rf.lastLogIndex()
+
+	rf.dlog(dElse, "Snapshot succesffulyy installed by %d", server)
+}
+
+func (rf *Raft) InstallSnapshot(args *SnapshotRPCArgs, reply *SnapshotRPCReply){
+	rf.dlog(dElse, "Snapshot trigged")
+	rf.mu.Lock()
+	if (args.Term < rf.currentTerm){
+		reply.Term = rf.currentTerm
+		rf.mu.Unlock()
+		return
+	}
+	rf.lastSnapIndex = args.LastSnapIndex
+	rf.lastSnapTerm = args.LastSnapTerm
+	rf.log = args.Log
+	rf.commitIndex = rf.lastSnapIndex+len(rf.log)-1
+	rf.lastApplied = rf.lastSnapIndex
+	rf.currentTerm = args.Term
+	
+	rf.persist(args.Data)
+
+	snap_msg := raftapi.ApplyMsg{SnapshotValid: true, Snapshot: args.Data, SnapshotTerm: rf.lastSnapTerm, SnapshotIndex: rf.lastSnapIndex}
+	rf.dlog(dApply, "APPLYing snapshot idx=%d commitIdx=%d", rf.lastApplied, rf.commitIndex)
+	rf.mu.Unlock()
+	rf.applyCh <- snap_msg
+	// rf.mu.Lock()
+	// rf.mu.Unlock()
+	
+
+
+}
+
 
 
 // the service or tester wants to create a Raft server. the ports

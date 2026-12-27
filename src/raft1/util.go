@@ -21,6 +21,7 @@ const (
 	dTerm   logTopic = "TERM" // election started / term changed / stepdown
 	dAppend logTopic = "APND" // AppendEntries sent/handled/replied
 	dDrop   logTopic = "DROP" // failed RPC or rejected stale term
+	dElse   logTopic = "ELSE"
 )
 
 var debugVerbosity int
