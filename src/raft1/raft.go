@@ -371,10 +371,11 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 			rf.dlog(dAppend, "AE_RECV <-S%d OK prevIdx=%d n=%d newLogLen=%d", args.LeaderID, args.PrevLogIndex, len(args.Entries), len(rf.log))
 		}
 		if (args.LeaderCommitIndex > rf.commitIndex){
-			//unsafe
-			// rf.commitIndex = min(len(rf.log)-1, args.LeaderCommitIndex)
-			rf.commitIndex = min(args.PrevLogIndex + len(args.Entries), args.LeaderCommitIndex)
-			rf.dlog(dCommit, "New COMMIT <-S%d commitIdx=%d logLen=%d", args.LeaderID, rf.commitIndex, len(rf.log))
+			newCommit := min(args.PrevLogIndex + len(args.Entries), args.LeaderCommitIndex)
+			if (newCommit > rf.commitIndex){
+				rf.commitIndex = newCommit
+				rf.dlog(dCommit, "New COMMIT <-S%d commitIdx=%d logLen=%d", args.LeaderID, rf.commitIndex, len(rf.log))
+			}
 		}
 		reply.Success = true
 		
@@ -451,13 +452,17 @@ func (rf *Raft) sendHeartbeats(term int){
 			}
 			go func(server int){
 				rf.mu.Lock()
+				if (rf.role != 2 || rf.currentTerm != term){
+					rf.mu.Unlock()
+					return
+				}
 
 				entries := make([]LogItem, 0)
 				lastLogIndex := len(rf.log)-1
 				prevLogIndex := rf.nextIndex[server]-1
 				prevLogTerm := rf.log[prevLogIndex].Term
 				if (rf.nextIndex[server] <= lastLogIndex){
-					entries = rf.log[rf.nextIndex[server]:]
+					entries = append([]LogItem(nil), rf.log[rf.nextIndex[server]:]...)
 				}
 				args := AppendEntriesArgs{rf.currentTerm, rf.me, prevLogIndex, prevLogTerm, entries, rf.commitIndex}
 				reply := AppendEntriesReply{}
@@ -481,15 +486,28 @@ func (rf *Raft) sendHeartbeats(term int){
 					rf.dlog(dTerm, "STEPDOWN <-S%d replyTerm=%d (via AE reply)", server, reply.Term)
 					return
 				}
+				if (rf.role != 2 || rf.currentTerm != args.Term){
+					return
+				}
 				// appended
-				if (reply.Success == true && len(entries) != 0){
-					rf.nextIndex[server] = lastLogIndex+1
-					rf.matchIndex[server] = lastLogIndex
-					rf.dlog(dAppend, "AE<-S%d OK nextIdx=%d matchIdx=%d", server, rf.nextIndex[server], rf.matchIndex[server])
+				if (reply.Success == true){
+					newMatch := prevLogIndex + len(entries)
+					if (newMatch > rf.matchIndex[server]){
+						rf.matchIndex[server] = newMatch
+					}
+					if (newMatch+1 > rf.nextIndex[server]){
+						rf.nextIndex[server] = newMatch+1
+					}
+					if (len(entries) != 0){
+						rf.dlog(dAppend, "AE<-S%d OK nextIdx=%d matchIdx=%d", server, rf.nextIndex[server], rf.matchIndex[server])
+					}
 				}
 				if (reply.Success == false){
+					if (rf.nextIndex[server] != prevLogIndex+1){
+						return
+					}
 					if (reply.XTerm == 0 || reply.XIndex == 0){
-						rf.nextIndex[server] = max(1, reply.XLen)
+						rf.nextIndex[server] = max(1, min(reply.XLen, len(rf.log)))
 						rf.dlog(dAppend, "AE<-S%d REJECT dec nextIdx=%d", server, rf.nextIndex[server])
 						return
 					}
@@ -504,9 +522,9 @@ func (rf *Raft) sendHeartbeats(term int){
 					}
 					
 					if (lastEntryForXTerm == 0){
-						rf.nextIndex[server] = reply.XIndex
+						rf.nextIndex[server] = max(1, min(reply.XIndex, len(rf.log)))
 					} else {
-						rf.nextIndex[server] = lastEntryForXTerm+1
+						rf.nextIndex[server] = max(1, min(lastEntryForXTerm+1, len(rf.log)))
 					}
 
 					
