@@ -466,6 +466,14 @@ func (rf *Raft) Start(command interface{}) (int, int, bool) {
 	term = rf.currentTerm
 	rf.persist(nil)
 	rf.dlog(dClient, "START idx=%d logLen=%d", index, rf.lastLogIndex()+1)
+	// go rf.sendHeartbeats(term)
+	for idx := range(rf.peers){
+		if (idx == rf.me){
+			continue
+		}
+		go rf.sendAppendEntry(idx, term)
+	}
+
 	return index, term, isLeader
 }
 
@@ -485,7 +493,14 @@ func (rf *Raft) sendHeartbeats(term int){
 			if (idx == me){
 				continue
 			}
-			go func(server int){
+			go rf.sendAppendEntry(idx, term)
+		}
+		time.Sleep(100* time.Millisecond)
+	}
+}
+
+
+func (rf *Raft) sendAppendEntry(server int, term int){
 				rf.mu.Lock()
 				if (rf.role != 2 || rf.currentTerm != term){
 					rf.mu.Unlock()
@@ -556,8 +571,6 @@ func (rf *Raft) sendHeartbeats(term int){
 						return
 					}
 					if (reply.XIndex <= rf.lastSnapIndex){
-						rf.nextIndex[server] = rf.lastLogIndex()+1
-						rf.matchIndex[server] = rf.lastLogIndex()
 						rf.dlog(dElse, "Too old client")
 						go rf.sendSnapshot(server)
 						return
@@ -584,12 +597,7 @@ func (rf *Raft) sendHeartbeats(term int){
 					// rf.nextIndex[server] = max(1, rf.nextIndex[server])
 					rf.dlog(dAppend, "AE<-S%d REJECT dec nextIdx=%d", server, rf.nextIndex[server])
 				}
-				
-			}(idx)
-		}
-		time.Sleep(100* time.Millisecond)
 	}
-}
 
 
 func (rf *Raft) commiter(){
