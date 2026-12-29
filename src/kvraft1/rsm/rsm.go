@@ -1,17 +1,16 @@
 package rsm
 
 import (
-	"sync"
 	"log"
 	"math/rand"
+	"sync"
 	"time"
 
 	"6.5840/kvsrv1/rpc"
 	"6.5840/labrpc"
-	"6.5840/raft1"
+	raft "6.5840/raft1"
 	"6.5840/raftapi"
-	"6.5840/tester1"
-
+	tester "6.5840/tester1"
 )
 
 type Op struct {
@@ -80,6 +79,11 @@ func MakeRSM(servers []*labrpc.ClientEnd, me int, persister *tester.Persister, m
 		rsm.rf = raft.Make(servers, me, persister, rsm.applyCh)
 	}
 	log.Default().Printf("RSM%d started", rsm.me)
+	snapshot := persister.ReadSnapshot()
+	if (len(snapshot) > 0){
+		log.Default().Printf("Snapshot restored")
+		rsm.sm.Restore(snapshot)
+	}
 	go rsm.Reader()
 	return rsm
 }
@@ -89,10 +93,20 @@ func (rsm *RSM) Raft() raftapi.Raft {
 }
 
 
+func (rsm *RSM) SnapMaker(index int){
+	if (rsm.maxraftstate != -1 && rsm.maxraftstate - rsm.rf.PersistBytes() < 10){
+		rsm.rf.Snapshot(index, rsm.sm.Snapshot())
+	}
+}
+
 // Reader helper used to read applyCh and wake up the routine waiting for the op.
 func (rsm *RSM) Reader(){
 	for commit := range rsm.applyCh{
 		if (!commit.CommandValid){
+			if (commit.SnapshotValid){
+				rsm.sm.Restore(commit.Snapshot)
+				rsm.SnapMaker(commit.CommandIndex)
+			}
 			continue
 		}
 		op := commit.Command.(Op)
@@ -105,6 +119,8 @@ func (rsm *RSM) Reader(){
 			delete(rsm.waitCh, commit.CommandIndex)
 		}
 		rsm.mu.Unlock()
+
+		rsm.SnapMaker(commit.CommandIndex)
 	}
 }
 

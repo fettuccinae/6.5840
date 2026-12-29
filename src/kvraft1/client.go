@@ -83,9 +83,10 @@ func (ck *Clerk) Put(key, value string, version rpc.Tversion) rpc.Err {
 	arg.Key = key
 	arg.Value = value
 	arg.Version = version
-	reply := rpc.PutReply{}
 	first := true
 	for {
+		reply := rpc.PutReply{}
+
 		ok := ck.clnt.Call(ck.servers[ck.Leader()], "KVServer.Put", &arg, &reply)
 		if ok{
 			err := reply.Err

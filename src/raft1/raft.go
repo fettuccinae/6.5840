@@ -166,6 +166,9 @@ func (rf *Raft) Snapshot(index int, snapshot []byte) {
 	
 	rf.mu.Lock()
 	defer rf.mu.Unlock()
+	if index <= rf.lastSnapIndex || index > rf.lastLogIndex() {
+		return
+	}
 	rf.dlog(dClient, "Snapshot stargts here with index: %d, lenght of log: %d", index, rf.lastSnapIndex+ len(rf.log))
 	physical_idx := rf.logIndex(index)
 	rf.lastSnapIndex = index
@@ -391,7 +394,11 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 	reply.Success = false
 	// make sure previous idx termss are same, raft guarntee if index and term is same, everything before is same
 	rf.dlog(dElse, "Sometimes negative number here. Prev Log term: %d")
-	if (args.PrevLogIndex <= rf.lastLogIndex() && args.PrevLogTerm == rf.logTerm(args.PrevLogIndex)){
+	if (args.PrevLogIndex < rf.lastSnapIndex){
+		reply.Success = true
+		return
+	}
+	if (args.PrevLogIndex >= rf.lastSnapIndex && args.PrevLogIndex <= rf.lastLogIndex() && args.PrevLogTerm == rf.logTerm(args.PrevLogIndex)){
 		// leader sent some entries
 		if (len(args.Entries) != 0){
 			for i, entry := range args.Entries{
@@ -423,7 +430,7 @@ func (rf *Raft) AppendEntries(args *AppendEntriesArgs, reply *AppendEntriesReply
 			args.LeaderID, args.PrevLogIndex, args.PrevLogTerm, rf.lastLogIndex(), rf.logTerm(rf.lastLogIndex()), len(args.Entries))
 	}
 	//optimization reply
-	if (reply.Success == false && args.PrevLogIndex <= rf.lastLogIndex()){
+	if (reply.Success == false && args.PrevLogIndex >= rf.lastSnapIndex && args.PrevLogIndex <= rf.lastLogIndex()){
 		reply.XTerm = rf.logTerm(args.PrevLogIndex)
 		for r_idx := rf.lastLogIndex(); r_idx > rf.lastSnapIndex; r_idx-- {
 			if (rf.logTerm(r_idx) == reply.XTerm){
@@ -577,7 +584,7 @@ func (rf *Raft) sendAppendEntry(server int, term int){
 					}
 
 					lastEntryForXTerm := 0
-					for idx := range(rf.lastLogIndex()+1){
+					for idx := rf.lastSnapIndex+1; idx <rf.lastLogIndex()+1; idx++{
 						if (rf.logTerm(idx) == reply.XTerm){
 							lastEntryForXTerm = idx
 						}
@@ -699,17 +706,21 @@ func (rf *Raft) sendSnapshot(server int){
 }
 
 func (rf *Raft) InstallSnapshot(args *SnapshotRPCArgs, reply *SnapshotRPCReply){
-	rf.dlog(dElse, "Snapshot trigged")
 	rf.mu.Lock()
+	reply.Term = rf.currentTerm
 	if (args.Term < rf.currentTerm){
-		reply.Term = rf.currentTerm
 		rf.mu.Unlock()
 		return
 	}
+	if args.LastSnapIndex <= rf.lastSnapIndex || args.LastSnapIndex <= rf.commitIndex {
+		rf.mu.Unlock()
+		return
+	}
+
 	rf.lastSnapIndex = args.LastSnapIndex
 	rf.lastSnapTerm = args.LastSnapTerm
 	rf.log = args.Log
-	rf.commitIndex = rf.lastSnapIndex+len(rf.log)-1
+	rf.commitIndex = rf.lastSnapIndex
 	rf.lastApplied = rf.lastSnapIndex
 	rf.currentTerm = args.Term
 	

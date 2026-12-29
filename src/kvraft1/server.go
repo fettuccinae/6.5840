@@ -1,7 +1,9 @@
 package kvraft
 
 import (
+	"bytes"
 	"sync"
+	"log"
 
 	"6.5840/kvraft1/rsm"
 	"6.5840/kvsrv1/rpc"
@@ -12,8 +14,8 @@ import (
 
 
 type Value struct{
-	value string
-	version rpc.Tversion
+	Value string
+	Version rpc.Tversion
 }
 
 type KVServer struct {
@@ -42,8 +44,8 @@ func (kv *KVServer) DoOp(req any) any {
 		reply := rpc.GetReply{}
 		kv.mu.Lock()
 		if val, ok := kv.KeyValueVersion[op_req.Val.(rpc.GetArgs).Key]; ok{
-			reply.Value = val.value
-			reply.Version = val.version
+			reply.Value = val.Value
+			reply.Version = val.Version
 			reply.Err = rpc.OK
 		} else{
 			reply.Value = ""
@@ -61,7 +63,7 @@ func (kv *KVServer) DoOp(req any) any {
 		kv.mu.Lock()
 		reply := rpc.PutReply{}
 		if val, ok := kv.KeyValueVersion[key]; ok{
-			if val.version == version{
+			if val.Version == version{
 				kv.KeyValueVersion[key] = Value{value, version+1}
 				reply.Err = rpc.OK
 			} else{
@@ -84,11 +86,30 @@ func (kv *KVServer) DoOp(req any) any {
 
 func (kv *KVServer) Snapshot() []byte {
 	// Your code here
-	return nil
+	w := new(bytes.Buffer)
+	e := labgob.NewEncoder(w)
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	e.Encode(kv.KeyValueVersion)
+
+	return w.Bytes()
 }
 
 func (kv *KVServer) Restore(data []byte) {
 	// Your code here
+	if len(data) < 1 { // bootstrap without any state?
+		return
+	}
+	
+	r := bytes.NewBuffer(data)
+	d := labgob.NewDecoder(r)
+	var KeyValueVersion = make(map[string]Value)
+	kv.mu.Lock()
+	defer kv.mu.Unlock()
+	if err := d.Decode(&KeyValueVersion); err != nil {
+		log.Fatalf("S%d Restore decode error: %v", kv.me, err)
+	}
+	kv.KeyValueVersion = KeyValueVersion
 }
 
 func (kv *KVServer) Get(args *rpc.GetArgs, reply *rpc.GetReply) {
@@ -130,9 +151,8 @@ func StartKVServer(servers []*labrpc.ClientEnd, gid tester.Tgid, me int, persist
 
 	kv := &KVServer{me: me}
 
-
-	kv.rsm = rsm.MakeRSM(servers, me, persister, maxraftstate, kv)
 	kv.KeyValueVersion = make(map[string]Value, 1)
+	kv.rsm = rsm.MakeRSM(servers, me, persister, maxraftstate, kv)
 	// You may need initialization code here.
 	return []any{kv, kv.rsm.Raft()}
 }
