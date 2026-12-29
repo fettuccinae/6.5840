@@ -2,6 +2,9 @@ package rsm
 
 import (
 	"sync"
+	"log"
+	"math/rand"
+	"time"
 
 	"6.5840/kvsrv1/rpc"
 	"6.5840/labrpc"
@@ -15,6 +18,15 @@ type Op struct {
 	// Your definitions here.
 	// Field names must start with capital letters,
 	// otherwise RPC will break.
+	Me int
+	Id int
+	Req any
+}
+
+
+type ReaderMsg struct{
+	id int
+	res any
 }
 
 
@@ -38,6 +50,7 @@ type RSM struct {
 	maxraftstate int // snapshot if log grows this big
 	sm           StateMachine
 	// Your definitions here.
+	waitCh		map[int] chan ReaderMsg
 }
 
 // servers[] contains the ports of the set of
@@ -61,15 +74,38 @@ func MakeRSM(servers []*labrpc.ClientEnd, me int, persister *tester.Persister, m
 		maxraftstate: maxraftstate,
 		applyCh:      make(chan raftapi.ApplyMsg),
 		sm:           sm,
+		waitCh: 	  make(map[int]chan ReaderMsg),
 	}
 	if !tester.UseRaftStateMachine {
 		rsm.rf = raft.Make(servers, me, persister, rsm.applyCh)
 	}
+	log.Default().Printf("RSM%d started", rsm.me)
+	go rsm.Reader()
 	return rsm
 }
 
 func (rsm *RSM) Raft() raftapi.Raft {
 	return rsm.rf
+}
+
+
+// Reader helper used to read applyCh and wake up the routine waiting for the op.
+func (rsm *RSM) Reader(){
+	for commit := range rsm.applyCh{
+		if (!commit.CommandValid){
+			continue
+		}
+		op := commit.Command.(Op)
+		
+		rsm.mu.Lock()
+		res := rsm.sm.DoOp(op.Req)
+
+		if ch, ok := rsm.waitCh[commit.CommandIndex]; ok{
+			ch <- ReaderMsg{op.Id, res}
+			delete(rsm.waitCh, commit.CommandIndex)
+		}
+		rsm.mu.Unlock()
+	}
 }
 
 
@@ -83,5 +119,32 @@ func (rsm *RSM) Submit(req any) (rpc.Err, any) {
 	// is the argument to Submit and id is a unique id for the op.
 
 	// your code here
-	return rpc.ErrWrongLeader, nil // i'm dead, try another server.
+	id := rand.Int()
+	rsm.mu.Lock()
+	op := Op{Me: rsm.me, Id: id, Req: req}
+
+	index, term, isLeader := rsm.rf.Start(op)
+	if (!isLeader){
+		rsm.mu.Unlock()
+		return rpc.ErrWrongLeader, nil // i'm dead, try another server.
+	}
+
+	ch := make(chan ReaderMsg, 1)
+	rsm.waitCh[index] = ch
+	rsm.mu.Unlock()
+
+	for {
+		select {
+		case res := <-ch:
+			if (res.id == op.Id){
+				return rpc.OK, res.res
+			}
+		case <- time.After(10 * time.Millisecond):
+			currTerm, isLeader := rsm.rf.GetState()
+			if !isLeader || currTerm != term{
+				return rpc.ErrWrongLeader, nil
+			}
+		}
+		
+	}
 }
